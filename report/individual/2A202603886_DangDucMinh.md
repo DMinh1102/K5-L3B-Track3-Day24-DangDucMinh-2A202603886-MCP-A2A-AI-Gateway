@@ -8,9 +8,9 @@ Commit dự đoán: <điền mã commit>
 
 | Điều kiện | Dự đoán `retries` | Dự đoán `fallback_cases` | Vì sao |
 |---|---|---|---|
-| `fault=0` | <điền> | <điền> | <điền> |
-| `fault=0.05` | <điền> | <điền> | <điền> |
-| `fault=0.2` | <điền> | <điền> | <điền> |
+| `fault=0` | 0 | 0 | Không tiêm lỗi và server chạy local, nên không có lời gọi nào cần thử lại |
+| `fault=0.05` | khoảng 24 | 0 | Mỗi lần thử hỏng với xác suất 0,05, nên 452 × (0,05 + 0,05²) ≈ 24 retry. Một lời gọi chỉ thất bại khi hỏng cả 3 lần: 452 × 0,05³ ≈ 0,06 |
+| `fault=0.2` | khoảng 108 | khoảng 4 | 452 × (0,2 + 0,2²) ≈ 108 retry. Số lời gọi hỏng cả 3 lần là 452 × 0,2³ ≈ 3,6, và mỗi lời gọi thiết yếu như vậy làm một case fallback |
 
 Sau khi chạy: dự đoán nào sai, sai vì cơ chế gì?
 
@@ -90,7 +90,7 @@ Bài là **mô phỏng**. Mỗi phần có một hệ quả cho kết luận:
 ## 5. Ghi nhận hỗ trợ
 
 - **AI:** Claude Code (Claude Sonnet 5.5) đọc đề, lập kế hoạch, viết `workflow.py`, `agents.py`,
-  `rules.py`, `verifier.py`, `ARCHITECTURE.md` và bản nháp báo cáo này. Tôi tự chạy các lệnh cài
+  `rules.py`, `verifier.py`, `ARCHITECTURE.md`, dự đoán ở mục 0 và bản nháp báo cáo này. Tôi tự chạy các lệnh cài
   đặt và `day24`.
 - **Tài liệu:** README, GUIDE, RUBRIC, RULES, `docs/resilience.md`, `docs/mock-server.md`.
-- **Người đã trao đổi:** <điền>
+- **Người đã trao đổi:** không
