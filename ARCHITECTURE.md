@@ -1,57 +1,94 @@
 # Architecture Record · Day 24 · Track 3
 
-Cập nhật tài liệu này cùng source; thay mọi ô `TODO` và mọi đoạn hướng dẫn bằng thiết kế của bạn. Mục tiêu là mô tả quyết định có thể kiểm chứng, không ghi prompt bí mật hoặc chain-of-thought.
-
 ## 1. System overview
 
-Vẽ hoặc mô tả luồng từ `inputs/<case_id>.json` đến MCP calls, specialist agents, verifier, output và trace. Có thể bắt đầu từ sơ đồ trong [README](README.md#kiến-trúc-hệ-thống) rồi sửa theo thiết kế của bạn.
-
 ```text
-Input → Coordinator → Specialists → Verifier → Output
-                         │              │
-                         └── MCP ───────┴── Trace
+inputs/<case_id>.json
+  → Coordinator (workflow.py)
+      → order-agent → payment-agent → refund-agent (đơn canceled/unavailable)
+                                    → shipment-agent (đơn khác, nếu thanh toán không có lỗi)
+      → rules.py (chọn Finding) → policy-agent
+  → verifier (verifier.py) → output + trace
+Mọi dữ liệu: agent → ResilientGateway → MCP Evidence Gateway
 ```
+
+Hệ thống chỉ dùng luật, không dùng LLM. Lời khách chỉ được dùng ở một chỗ: khi evidence không có
+lỗi nào, một biểu thức chính quy phân biệt khiếu nại giao hàng với khiếu nại thanh toán
+(`valid_split_payment` hay `unsupported_claim`).
 
 ## 2. Agent ownership
 
-| Actor | Input | Trách nhiệm | Output/handoff |
-| --- | --- | --- | --- |
-| Coordinator | TODO | TODO | TODO |
-| Order/item | TODO | TODO | TODO |
-| Payment | TODO | TODO | TODO |
-| Shipment | TODO | TODO | TODO |
-| Policy | TODO | TODO | TODO |
-| Verifier | TODO | TODO | TODO |
+| Actor | Input | Trách nhiệm | Tool được gọi | Output/handoff |
+| --- | --- | --- | --- | --- |
+| Coordinator | case | giao việc, chọn nhánh, ghép output | không | output |
+| order-agent | `order_id` | đơn có tồn tại, trạng thái, item | `get_order`, `get_order_items` | `ORDER_FOUND` / `ORDER_NOT_FOUND` |
+| payment-agent | `order_id` | các lần capture | `get_payments` | `PAYMENTS_CHECKED` |
+| refund-agent | `order_id` | refund pending/failed | `get_refunds` | `REFUNDS_CHECKED` |
+| shipment-agent | `order_id` | ngày giao, ngày bàn giao | `get_shipment` | `DELIVERY_CHECKED` |
+| policy-agent | topic | lấy luật làm căn cứ | `get_policy` | `POLICY_READY` |
+| verifier | output nháp, ref đã nhận | kiểm chéo | không | `PASS` hoặc mã lỗi |
 
-Nêu rõ actor nào được quyền gọi tool nào. Tránh cho mọi agent quyền truy vấn tất cả tool nếu không cần thiết.
+Quyền gọi tool được khai báo trong `AGENT_TOOLS` (`agents.py`); `CaseDesk.fetch` từ chối tool
+ngoài danh sách của agent.
 
 ## 3. Giao tiếp giữa các agent
 
-Mô tả dữ liệu mà coordinator giao cho từng agent và nhận lại (message envelope), correlation theo `case_id`, điều kiện handoff, timeout và cách tránh vòng lặp. Chỉ trace sự kiện/decision code quan sát được; không trace nội dung suy luận riêng.
+Các agent chạy trong cùng một tiến trình. Mỗi case có một `CaseDesk` riêng giữ `case_id` và bảng
+`tool → evidence_ref`. Coordinator giao việc bằng `task_assigned` (`target`, `decision_code`), agent
+trả về dữ liệu và ghi `handoff`. Luồng là một chiều, mỗi agent chạy tối đa một lần mỗi loại việc
+nên không có vòng lặp. Timeout mỗi lời gọi là 60s (`RetryPolicy.call_timeout`). Trace chỉ ghi sự
+kiện và mã quyết định.
 
 ## 4. Evidence lifecycle
 
-Mô tả cách validate MCP response, lưu `evidence_ref`, map evidence vào claim/output và emit `tool_result_consumed`. Evidence không được tái sử dụng giữa các case.
+`mcp_gateway.py` kiểm envelope theo `mcp-evidence-response-v1`. Khi agent dùng kết quả, `CaseDesk`
+lưu `evidence_ref` và ghi `tool_result_consumed`. Mỗi `Finding` liệt kê đúng những nguồn chứng
+minh kết luận; output chỉ trích các ref đó, cộng policy tương ứng. Ref dùng để loại trừ vẫn nằm
+trong trace nhưng không được trích. `CaseDesk` bị bỏ khi hết case và CLI gọi `forget_case`, nên
+evidence không dùng chéo case.
+
+Thứ tự ưu tiên khi chọn kết luận:
+
+1. Không có đơn → `insufficient_evidence`.
+2. Đơn canceled/unavailable: refund failed → refund pending → `*_order_paid`.
+3. Còn lại: capture trùng → thu thừa → giao trễ → split hợp lệ → `unsupported_claim`.
 
 ## 5. Failure policy
 
 | Failure | Retry? | Fallback | Trace event/code |
 | --- | --- | --- | --- |
-| MCP timeout / 5xx / 429 | Có: tối đa 3 lần, exponential backoff + jitter, `call_timeout` 60s (`resilience.py`) | Hết lần retry thì `GatewayError(transient)`, case ra `insufficient_evidence` (`fallback.py`) | `verification_completed`, `FALLBACK_TOOL_TRANSIENT` |
-| Not found | Không: cache âm theo idempotency key | `try_call` để agent hạ cấp kết luận, hoặc fallback của CLI | `FALLBACK_TOOL_NOT_FOUND` |
+| MCP timeout / 5xx / 429 (`503 service unavailable, try again`) | Tối đa 3 lần, backoff + jitter | `GatewayError(transient)`, case ra `insufficient_evidence` | `verification_completed`, `FALLBACK_TOOL_TRANSIENT` |
+| Entity không tồn tại (`data.found=false`) | Không | `insufficient_evidence`, trích chính ref đó | `ORDER_NOT_FOUND` |
+| Ngoài phạm vi case (`outside the scope of case`) | Không | Fallback của CLI | `FALLBACK_TOOL_INVALID_REQUEST` |
 | Response sai evidence contract | Không | Fallback, không dùng dữ liệu đó | `FALLBACK_TOOL_INVALID_RESPONSE` |
-| LLM lỗi / timeout / JSON hỏng | Failover qua provider kế tiếp, circuit breaker (`llm_gateway.py`) | Rule fallback bắt buộc | Không trace prompt; ghi `provider` vào attributes nếu cần |
-| Source conflict | TODO | TODO | TODO |
-| Invalid specialist result | TODO | TODO | TODO |
+| Source conflict (`delivered_at` của order và shipment) | Không | Tin shipment theo policy `data_sources`, ghi `data_conflicts` | `tool_result_consumed` của policy-agent |
+| Draft không qua verifier | Không | Hạ cấp thành `insufficient_evidence` | mã lỗi của verifier |
 
-Kiểm thử offline: `day24 simulate` và `pytest` (xem `docs/resilience.md`).
-
-Retry phải có giới hạn và idempotent. Không chuyển missing evidence thành dữ liệu phỏng đoán.
+Bằng chứng thiết yếu dùng `gateway.call`, nên lỗi không cứu được làm cả case fallback và được đếm
+trong `fallback_cases`. Chỉ policy `data_sources` dùng `try_call`: thiếu nó thì kết luận vẫn giữ,
+chỉ không trích ref đó.
 
 ## 6. Verification invariants
 
-Liệt kê kiểm tra trước finalize: schema, entity scope, evidence ownership, claim linkage, money totals, responsibility/action consistency và confidence bounds.
+`verifier.problems` kiểm:
+
+- tổng `refund_lines` bằng `recommended_refund_brl`;
+- chỉ `action_required` mới có tiền hoàn, và phải có hành động;
+- có ít nhất một ref, mọi ref đều nhận được trong case này;
+- `insufficient_evidence` không hoàn tiền và confidence không quá 0,5;
+- confidence trong [0, 1].
+
+Schema output và trace được CLI kiểm thêm. Entity trong output lấy trực tiếp từ evidence.
+
+Giả định của chúng tôi (policy không quy định): `platform` chịu trách nhiệm cho đơn
+canceled/unavailable; `payment_provider` cho capture trùng và thu thừa; `entity_id` của refund line
+là `payment_reference` cho capture trùng, `refund_id` cho refund lỗi, còn lại là `order_id`; kết
+luận `no_action` không gán bên chịu trách nhiệm.
 
 ## 7. Reproducibility
 
-Ghi model/config, dependency pinning, concurrency limit, random seed (nếu có), lệnh chạy và các giới hạn tài nguyên. Không ghi API key.
+- Không dùng model, không có seed cho quyết định nghiệp vụ; chỉ jitter của retry là ngẫu nhiên.
+- Python 3.13, dependency theo khoảng phiên bản trong `pyproject.toml`.
+- Chạy tuần tự từng case, không song song.
+- Lệnh: `day24 mock-server`, rồi `day24 run --note "..."`, `day24 validate`, `day24 package`,
+  `day24 verify --mssv 2A202603886`.
