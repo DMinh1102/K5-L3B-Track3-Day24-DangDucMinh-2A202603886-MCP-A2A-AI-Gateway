@@ -62,8 +62,11 @@ class CaseDesk:
 
     async def optional_policy(self, topic: str) -> str | None:
         """Supporting policy: if it cannot be read, the case continues without citing it."""
+        self.assign("policy-agent", "CHECK_SOURCE_PRIORITY")
         outcome = await self.gateway.try_call("get_policy", case_id=self.case_id, topic=topic)
         if not outcome.ok:
+            self.handoff("policy-agent", "POLICY_UNAVAILABLE")
             return None
         self._record("policy-agent", "get_policy", topic, outcome.evidence)
+        self.handoff("policy-agent", "SOURCE_PRIORITY_READY")
         return outcome.evidence["evidence_ref"]
